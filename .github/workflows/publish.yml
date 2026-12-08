@@ -1,0 +1,110 @@
+name: Build and publish
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-24.04: @itwin/certa's postinstall (playwright install chromium) doesn't support ubuntu-latest (26.04) yet
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm run test:unit
+
+      - name: Audit
+        run: npm audit --registry=https://registry.npmjs.org --audit-level=high --omit=dev
+
+      - name: Pack
+        run: npm pack
+
+      - name: Upload package
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: insights-client
+          path: itwin-insights-client-*.tgz
+          if-no-files-found: error
+
+  check-version:
+    name: Check version
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      should-publish: ${{ steps.check.outputs.should-publish }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Compare local version with npm
+        id: check
+        run: |
+          name=$(node -p "require('./package.json').name")
+          localVer=$(node -p "require('./package.json').version")
+          remoteVer=$(npm view "$name" version 2>/dev/null || true)
+          if [ -z "$remoteVer" ]; then
+            remoteVer=0.0.0
+          fi
+          olderVer=$(printf '%s\n' "$localVer" "$remoteVer" | sort -V | head -n1)
+          if [ "$localVer" != "$remoteVer" ] && [ "$remoteVer" = "$olderVer" ]; then
+            echo "Local version $localVer is newer than npm version $remoteVer; publishing."
+            shouldPublish=true
+          else
+            echo "Local version $localVer is not newer than npm version $remoteVer; skipping publish."
+            shouldPublish=false
+          fi
+          echo "should-publish=$shouldPublish" >> "$GITHUB_OUTPUT"
+          echo "version=$localVer" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish to npm
+    needs: [build, check-version]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.check-version.outputs.should-publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC)
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24 # bundles npm >= 11.5.1, required for trusted publishing
+          registry-url: https://registry.npmjs.org
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: insights-client
+          path: dist
+
+      - name: Publish
+        run: npm publish ./dist/itwin-insights-client-${{ needs.check-version.outputs.version }}.tgz --tag latest --access public
